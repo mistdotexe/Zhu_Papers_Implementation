@@ -4,15 +4,38 @@ function varargout = waveform_library(cmd, varargin)
 %   lib = waveform_library(cfg)
 %       Build the transmit-waveform library described in Zhu et al. (2025).
 %       Each element of lib is a struct with fields:
-%           type, type_index, lambda, b, name, index
+%           type, type_index, lambda, b, name, index, I1, I2
 %
 %   R = waveform_library('covariance', action, cfg, range)
 %       Return the 3-by-3 measurement-noise covariance for one action.
 %       The measurement vector is z = [range; range_rate; azimuth].
+%       action may also be a struct array; in that case R is 3-by-3-by-N.
 %
-%   Phase 1 supports the closed-form CRLBs for GPLFM, GPCW, and TPCW.
-%   GPHFM/GPEFM actions can be stored in the library, but requesting their
-%   covariance raises a clear "not implemented" error.
+%   The library contains the full five-type set:
+%       GPLFM, GPHFM, GPEFM, TPCW, GPCW
+%
+%   GPLFM/GPCW/TPCW use the closed-form CRLBs.  GPHFM/GPEFM use the
+%   numerical CRLB obtained from the Gaussian-modulated NLFM phase
+%   functions of Eqs. (8), (45)-(49).  The FIM is implemented in the
+%   convention that reproduces the paper's GPLFM closed form:
+%
+%       w(t) = 1/(lambda*sqrt(pi)) * exp(-t^2/lambda^2)
+%       I1   = integral( xi'(t)^2 * w(t) )
+%       I2   = integral( t * xi'(t) * w(t) )
+%       J    = eta * [ 1/(2*lambda^2) + b^2*I1,  b*I2;
+%                      b*I2,                     lambda^2/2 ]
+%       N    = T * J^{-1} * T',   T = diag(c/2, c/(2*wc))
+%
+%   With xi(t) = t^2 this is exactly the GPLFM covariance of Eq. (42).
+%
+%   GPHFM and GPEFM phase functions are evaluated in raw seconds:
+%
+%       GPHFM:  xi'(t) = sign(t) / (T1 + |t|)
+%       GPEFM:  xi'(t) = sign(t) * exp(|t|)
+%
+%   T1 is configurable through cfg.library.T1.  The default 0.1 keeps the
+%   b_NLFM sweep at a chirp strength comparable to the GPLFM sweep; a much
+%   smaller T1 implies a very large instantaneous bandwidth.
 %
 %   Reference:
 %       P. Zhu, X. Si, J. Han, and J. Liang, "Nonlinear Waveform Sensing for
@@ -51,9 +74,21 @@ switch lower(char(cmd))
     case 'defaults'
         varargout{1} = library_cfg(struct());
 
+    case 'moments'
+        if numel(varargin) < 1
+            error('waveform_library:badMomentsCall', ...
+                'Usage: m = waveform_library(''moments'', action, cfg).');
+        end
+        action = varargin{1};
+        cfg = varargin{2};
+        lc = library_cfg(cfg);
+        [I1, I2] = nl_moments(upper(char(action.type)), ...
+            action.lambda, lc);
+        varargout{1} = struct('I1', I1, 'I2', I2);
+
     otherwise
         error('waveform_library:badCommand', ...
-            'Unknown command "%s". Use ''covariance'' or pass a cfg struct.', ...
+            'Unknown command "%s". Use ''covariance'', ''defaults'', or ''moments''.', ...
             char(cmd));
 end
 end
@@ -66,7 +101,7 @@ lambda_values = lc.lambda(:).';
 types = lc.types;
 
 lib = struct('type', {}, 'type_index', {}, 'lambda', {}, ...
-             'b', {}, 'name', {}, 'index', {});
+             'b', {}, 'name', {}, 'index', {}, 'I1', {}, 'I2', {});
 
 index = 0;
 for ti = 1:numel(types)
@@ -97,6 +132,15 @@ for ti = 1:numel(types)
             lib(index).b = b_values(bi);
             lib(index).name = sprintf('%s_l%03d_b%03d', type, li, bi);
             lib(index).index = index;
+
+            if strcmp(type, 'GPHFM') || strcmp(type, 'GPEFM')
+                [I1, I2] = nl_moments(type, lambda, lc);
+                lib(index).I1 = I1;
+                lib(index).I2 = I2;
+            else
+                lib(index).I1 = NaN;
+                lib(index).I2 = NaN;
+            end
         end
     end
 end
@@ -113,6 +157,14 @@ if ~isstruct(action) || ~isfield(action, 'type') || ...
         ~isfield(action, 'lambda') || ~isfield(action, 'b')
     error('waveform_library:badAction', ...
         'action must be a struct with type, lambda, and b fields.');
+end
+
+if numel(action) > 1
+    R = zeros(3, 3, numel(action));
+    for k = 1:numel(action)
+        R(:, :, k) = covariance_for_action(action(k), cfg, range);
+    end
+    return;
 end
 
 c = get_field(cfg, 'c', 299792458);
@@ -158,9 +210,30 @@ switch upper(char(action.type))
         N22 = 5 * c^2 / (2 * wc^2 * lambda^2 * eta);
 
     case {'GPHFM', 'GPEFM'}
-        error('waveform_library:notImplemented', ...
-            ['The numerical CRLB for %s is deferred to phase 2. ' ...
-             'Use GPLFM, GPCW, or TPCW for now.'], upper(char(action.type)));
+        if isfield(action, 'I1') && isfield(action, 'I2') && ...
+                isfinite(action.I1) && isfinite(action.I2)
+            I1 = action.I1;
+            I2 = action.I2;
+        else
+            lc = library_cfg(cfg);
+            [I1, I2] = nl_moments(upper(char(action.type)), lambda, lc);
+        end
+
+        A = 1 / (2 * lambda^2) + b^2 * I1;
+        B = b * I2;
+        D = lambda^2 / 2;
+
+        % Analytic inverse of the 2-by-2 information matrix.  Writing
+        % det(J)/eta^2 = A*D - B^2 = 1/4 + b^2*(I1*D - I2^2) avoids the
+        % catastrophic cancellation of a direct 2-by-2 inverse when b is
+        % large.  Cauchy-Schwarz guarantees I1*D - I2^2 >= 0.
+        slack = max(I1 * D - I2^2, 0);
+        detM = 0.25 + b^2 * slack;
+        detM = max(detM, realmin);
+
+        N11 = (c^2 / (4 * eta)) * D / detM;
+        N12 = -(c^2 / (4 * wc * eta)) * B / detM;
+        N22 = (c^2 / (4 * wc^2 * eta)) * A / detM;
 
     otherwise
         error('waveform_library:badType', ...
@@ -183,6 +256,58 @@ end
 end
 
 % -------------------------------------------------------------------------
+function [I1, I2] = nl_moments(type, lambda, lc)
+%NL_MOMENTS Numerical phase-function moments for GPHFM and GPEFM.
+%
+%   The phase is evaluated in raw seconds.  T1 is therefore expressed in
+%   seconds as well; it is configurable through cfg.library.T1.
+
+[u, w] = gauss_hermite(max(8, round(lc.n_quad)));
+t = lambda * u;
+
+switch upper(char(type))
+    case 'GPHFM'
+        T1 = max(lc.T1, realmin);
+        xi_prime = sign(t) ./ (T1 + abs(t));
+
+    case 'GPEFM'
+        xi_prime = sign(t) .* exp(abs(t));
+
+    otherwise
+        error('waveform_library:badType', ...
+            'NLFM moments are only defined for GPHFM and GPEFM.');
+end
+
+I1 = (1 / sqrt(pi)) * sum(w .* xi_prime.^2);
+I2 = (1 / sqrt(pi)) * sum(w .* t .* xi_prime);
+end
+
+% -------------------------------------------------------------------------
+function [x, w] = gauss_hermite(n)
+%GAUSS_HERMITE Gaussian-Hermite nodes and weights (Golub-Welsch).
+persistent x_cache w_cache n_cache
+if ~isempty(n_cache) && n_cache == n
+    x = x_cache;
+    w = w_cache;
+    return;
+end
+
+k = 1:(n - 1);
+beta = sqrt(k / 2);
+J = diag(beta, 1) + diag(beta, -1);
+[V, D] = eig(J);
+
+[d, idx] = sort(diag(D));
+V = V(:, idx);
+w = sqrt(pi) * (V(1, :).').^2;
+x = d;
+
+x_cache = x;
+w_cache = w;
+n_cache = n;
+end
+
+% -------------------------------------------------------------------------
 function lc = library_cfg(cfg)
 lc = struct();
 
@@ -201,9 +326,18 @@ if ~isfield(lc, 'b_NLFM') || isempty(lc.b_NLFM)
     lc.b_NLFM = -1e5:0.2e5:1e5;
 end
 if ~isfield(lc, 'types') || isempty(lc.types)
-    lc.types = {'GPLFM', 'GPCW', 'TPCW'};
+    lc.types = {'GPLFM', 'GPHFM', 'GPEFM', 'TPCW', 'GPCW'};
 elseif ischar(lc.types) || isstring(lc.types)
     lc.types = cellstr(lc.types);
+end
+if ~isfield(lc, 'T1') || isempty(lc.T1)
+    % Raw-seconds GPHFM modulation constant.  A value of 0.1 s gives the
+    % b_NLFM library a chirp strength comparable to the GPLFM library;
+    % override it through cfg.library.T1.
+    lc.T1 = 0.1;
+end
+if ~isfield(lc, 'n_quad') || isempty(lc.n_quad)
+    lc.n_quad = 100;
 end
 end
 

@@ -20,13 +20,18 @@ classdef imm_ekf < handle
 %
 %       imm_ekf.demo();          % closed-loop demo using the full project
 %
+%   Set cfg.guidance to 'PEC' (expected posterior covariance) or 'PBCRLB'
+%   (prediction Bayesian Cramer-Rao lower bound).  Set cfg.detection.enable
+%   to true to include the waveform-dependent detection model of Zhu et al.
+%   (2023).  Clutter/PDA association is intentionally not implemented.
+%
 %   Reference:
 %       P. Zhu, X. Si, J. Han, and J. Liang, "Nonlinear Waveform Sensing for
 %       Cognitive Radar Based on Reinforcement Learning," IEEE JSTARS, 2025.
 
     properties
         cfg          % configuration struct
-        models       % 1-by-3 struct array: name, F, Q, x, P
+        models       % 1-by-3 struct array: name, F, Q, x, P, J
         mu           % current model probabilities (3-by-1)
         x            % fused state estimate (6-by-1)
         P            % fused state covariance (6-by-6)
@@ -50,6 +55,7 @@ classdef imm_ekf < handle
             for i = 1:numel(obj.models)
                 obj.models(i).x = obj.x;
                 obj.models(i).P = obj.P;
+                obj.models(i).J = imm_ekf.inv_spd(obj.P);
             end
         end
 
@@ -60,6 +66,10 @@ classdef imm_ekf < handle
             %
             %   z : 3-by-1 measurement [range; range_rate; azimuth]
             %   R : 3-by-3 measurement covariance, or a scalar variance
+            %
+            %   In addition to the state estimate, this method propagates the
+            %   per-model Bayesian information matrix (BIM) required by the
+            %   PBCRLB guidance criterion.
 
             z = z(:);
             if numel(z) ~= 3
@@ -76,17 +86,191 @@ classdef imm_ekf < handle
             end
             R = imm_ekf.symmetrize(R);
 
+            core = obj.predict_core();
+            n = numel(obj.models);
+
+            % ---- Per-model EKF measurement update ---------------------------
+            x_upd = zeros(6, n);
+            P_upd = zeros(6, 6, n);
+            J_upd = zeros(6, 6, n);
+            S_all = zeros(3, 3, n);
+            innov_all = zeros(3, n);
+            loglik = zeros(n, 1);
+
+            eye6 = eye(6);
+            R_inv = R \ eye(3);
+
+            for i = 1:n
+                x_pred = core.x_pred(:, i);
+                P_pred = core.P_pred(:, :, i);
+                H = core.H(:, :, i);
+
+                S = H * P_pred * H' + R;
+                S = imm_ekf.symmetrize(S);
+                S_all(:, :, i) = S;
+
+                K = P_pred * H' / S;
+
+                [h, ~] = imm_ekf.measurement(x_pred, obj.cfg.radar_pos);
+                nu = z - h;
+                nu(3) = imm_ekf.wrap_angle(nu(3));
+                innov_all(:, i) = nu;
+
+                x_upd(:, i) = x_pred + K * nu;
+
+                IKH = eye6 - K * H;
+                P_upd(:, :, i) = IKH * P_pred;
+                P_upd(:, :, i) = imm_ekf.symmetrize(P_upd(:, :, i));
+                P_upd(:, :, i) = imm_ekf.ensure_psd(P_upd(:, :, i));
+
+                % Bayesian information matrix update with the actual R.
+                J_data = H' * (R_inv * H);
+                J_upd(:, :, i) = core.J_pred(:, :, i) + J_data;
+                J_upd(:, :, i) = imm_ekf.symmetrize(J_upd(:, :, i));
+                J_upd(:, :, i) = imm_ekf.ensure_psd(J_upd(:, :, i));
+
+                loglik(i) = -0.5 * (nu' * (S \ nu) + ...
+                    imm_ekf.logdet(S) + 3 * log(2 * pi));
+            end
+
+            % ---- Model probability update ---------------------------------
+            logw = log(max(core.cbar, realmin)) + loglik;
+            logw_max = max(logw);
+
+            if ~isfinite(logw_max)
+                mu_new = ones(n, 1) / n;
+            else
+                w = exp(logw - logw_max);
+                sw = sum(w);
+                if sw <= 0 || ~isfinite(sw)
+                    mu_new = ones(n, 1) / n;
+                else
+                    mu_new = w / sw;
+                end
+            end
+            mu_new = max(mu_new, realmin);
+            mu_new = mu_new / sum(mu_new);
+
+            % ---- Store per-model results ----------------------------------
+            for i = 1:n
+                obj.models(i).x = x_upd(:, i);
+                obj.models(i).P = P_upd(:, :, i);
+                obj.models(i).J = J_upd(:, :, i);
+            end
+            obj.mu = mu_new;
+
+            % ---- Fuse model estimates -------------------------------------
+            x_fused = zeros(6, 1);
+            for i = 1:n
+                x_fused = x_fused + mu_new(i) * x_upd(:, i);
+            end
+
+            P_fused = zeros(6, 6);
+            for i = 1:n
+                dx = x_upd(:, i) - x_fused;
+                P_fused = P_fused + ...
+                    mu_new(i) * (P_upd(:, :, i) + dx * dx');
+            end
+            P_fused = imm_ekf.symmetrize(P_fused);
+            P_fused = imm_ekf.ensure_psd(P_fused);
+
+            obj.x = x_fused;
+            obj.P = P_fused;
+
+            % ---- Fuse the per-model BCRLBs ---------------------------------
+            C_models = zeros(6, 6, n);
+            C_fused = zeros(6, 6);
+            for i = 1:n
+                C_models(:, :, i) = imm_ekf.inv_spd(J_upd(:, :, i));
+                C_fused = C_fused + mu_new(i) * C_models(:, :, i);
+            end
+            C_fused = imm_ekf.symmetrize(C_fused);
+            C_fused = imm_ekf.ensure_psd(C_fused);
+
+            est = core;
+            est.x = x_fused;
+            est.P = P_fused;
+            est.mu = mu_new;
+            est.x_models = x_upd;
+            est.P_models = P_upd;
+            est.J_models = J_upd;
+            est.C_models = C_models;
+            est.C = C_fused;
+            est.S = S_all;
+            est.innov = innov_all;
+            est.loglik = loglik;
+            est.BCRLB_pos = C_fused(1, 1) + C_fused(4, 4);
+            est.BCRLB_vel = C_fused(2, 2) + C_fused(5, 5);
+        end
+
+        function est = predict(obj)
+            %PREDICT Run one IMM prediction step without a measurement update.
+            %
+            %   Used for the optional missed-detection path.  The predicted
+            %   state, covariance and BIM become the new model priors, and
+            %   the model probabilities become the predicted probabilities
+            %   cbar because no measurement likelihood is available.
+
+            core = obj.predict_core();
+            n = numel(obj.models);
+
+            C_models = zeros(6, 6, n);
+            C_fused = zeros(6, 6);
+            for i = 1:n
+                obj.models(i).x = core.x_pred(:, i);
+                obj.models(i).P = core.P_pred(:, :, i);
+                obj.models(i).J = core.J_pred(:, :, i);
+                C_models(:, :, i) = imm_ekf.inv_spd(core.J_pred(:, :, i));
+                C_fused = C_fused + core.cbar(i) * C_models(:, :, i);
+            end
+            C_fused = imm_ekf.symmetrize(C_fused);
+            C_fused = imm_ekf.ensure_psd(C_fused);
+
+            obj.mu = core.cbar;
+            obj.x = core.x_pred_fused;
+            obj.P = core.P_pred_fused;
+
+            est = core;
+            est.x = obj.x;
+            est.P = obj.P;
+            est.mu = obj.mu;
+            est.x_models = core.x_pred;
+            est.P_models = core.P_pred;
+            est.J_models = core.J_pred;
+            est.C_models = C_models;
+            est.C = C_fused;
+            est.S = [];
+            est.innov = [];
+            est.loglik = [];
+            est.BCRLB_pos = C_fused(1, 1) + C_fused(4, 4);
+            est.BCRLB_vel = C_fused(2, 2) + C_fused(5, 5);
+        end
+
+        function C = bcrlb(obj)
+            %BCRLB Model-probability-weighted Bayesian CRLB at the current step.
+            C = zeros(6);
+            for i = 1:numel(obj.models)
+                C = C + obj.mu(i) * imm_ekf.inv_spd(obj.models(i).J);
+            end
+            C = imm_ekf.symmetrize(C);
+            C = imm_ekf.ensure_psd(C);
+        end
+    end
+
+    methods (Access = private)
+        function core = predict_core(obj)
+            %PREDICT_CORE IMM mixing and per-model prediction (no update).
+
             n = numel(obj.models);
 
             % ---- Model prediction probabilities and mixing weights --------
             cbar = obj.cfg.Pi' * obj.mu;          % cbar(i) = sum_j Pi(j,i) mu(j)
-            cbar = max(cbar, realmin);            % Clips cbar to be a least the smallest normalized floating point number
+            cbar = max(cbar, realmin);
             cbar = cbar / sum(cbar);
 
             mix = zeros(n, n);
             for i = 1:n
                 for j = 1:n
-                    % mix(j,i) is the interaction probability from model j to model i 
                     mix(j, i) = obj.cfg.Pi(j, i) * obj.mu(j) / cbar(i);
                 end
             end
@@ -110,16 +294,11 @@ classdef imm_ekf < handle
                 P0(:, :, i) = imm_ekf.ensure_psd(P0(:, :, i));
             end
 
-            % ---- Per-model EKF prediction and update -----------------------
+            % ---- Per-model prediction -------------------------------------
             x_pred = zeros(6, n);
             P_pred = zeros(6, 6, n);
-            x_upd = zeros(6, n);
-            P_upd = zeros(6, 6, n);
             H_all = zeros(3, 6, n);
-            S_all = zeros(3, 3, n);
-            innov_all = zeros(3, n);
-            loglik = zeros(n, 1);
-
+            J_pred = zeros(6, 6, n);
             eye6 = eye(6);
 
             for i = 1:n
@@ -131,97 +310,46 @@ classdef imm_ekf < handle
                 P_pred(:, :, i) = imm_ekf.symmetrize(P_pred(:, :, i));
                 P_pred(:, :, i) = imm_ekf.ensure_psd(P_pred(:, :, i));
 
-                [h, H] = imm_ekf.measurement(x_pred(:, i), obj.cfg.radar_pos);
+                [~, H] = imm_ekf.measurement(x_pred(:, i), obj.cfg.radar_pos);
                 H_all(:, :, i) = H;
 
-                S = H * P_pred(:, :, i) * H' + R;
-                S = imm_ekf.symmetrize(S);
-                S_all(:, :, i) = S;
-
-                K = P_pred(:, :, i) * H' / S;
-                
-                % nu is the innovation, I.e. the difference between what would be measured given
-                % 
-                nu = z - h;
-                nu(3) = imm_ekf.wrap_angle(nu(3));
-                innov_all(:, i) = nu;
-
-                x_upd(:, i) = x_pred(:, i) + K * nu;
-
-                IKH = eye6 - K * H;
-                % Joseph form keeps the posterior covariance symmetric/PSD. Not what is used in the paper
-                %P_upd(:, :, i) = IKH * P_pred(:, :, i) * IKH' + K * R * K';
-
-                % Usual form of KF
-                P_upd(:, :, i) = IKH * P_pred(:, :, i);
-
-                P_upd(:, :, i) = imm_ekf.symmetrize(P_upd(:, :, i));
-                P_upd(:, :, i) = imm_ekf.ensure_psd(P_upd(:, :, i));
-
-
-                
-                loglik(i) = -0.5 * (nu' * (S \ nu) + ...
-                    imm_ekf.logdet(S) + 3 * log(2 * pi));
-            end
-
-            % ---- Model probability update ---------------------------------
-            logw = log(max(cbar, realmin)) + loglik;
-            logw_max = max(logw);
-
-            % If output has infinities and/or div by zeros output even distribution
-            if ~isfinite(logw_max)
-                mu_new = ones(n, 1) / n;
-            else
-                w = exp(logw - logw_max);
-                sw = sum(w);
-                if sw <= 0 || ~isfinite(sw)
-                    mu_new = ones(n, 1) / n;
+                if isfield(obj.models(i), 'J') && ~isempty(obj.models(i).J)
+                    J_prev = obj.models(i).J;
                 else
-                    mu_new = w / sw;
+                    J_prev = imm_ekf.inv_spd(obj.models(i).P);
                 end
+                C_prev = imm_ekf.inv_spd(J_prev);
+                J_pred(:, :, i) = imm_ekf.inv_spd(Q + F * C_prev * F');
+                J_pred(:, :, i) = imm_ekf.symmetrize(J_pred(:, :, i));
+                J_pred(:, :, i) = imm_ekf.ensure_psd(J_pred(:, :, i));
             end
-            mu_new = max(mu_new, realmin);
-            mu_new = mu_new / sum(mu_new);
 
-            % ---- Store per-model results ----------------------------------
+            % ---- Fused prediction ------------------------------------------
+            x_pred_fused = zeros(6, 1);
             for i = 1:n
-                obj.models(i).x = x_upd(:, i);
-                obj.models(i).P = P_upd(:, :, i);
+                x_pred_fused = x_pred_fused + cbar(i) * x_pred(:, i);
             end
-            obj.mu = mu_new;
 
-            % ---- Fuse model estimates -------------------------------------
-            x_fused = zeros(6, 1);
+            P_pred_fused = zeros(6, 6);
             for i = 1:n
-                x_fused = x_fused + mu_new(i) * x_upd(:, i);
+                dx = x_pred(:, i) - x_pred_fused;
+                P_pred_fused = P_pred_fused + ...
+                    cbar(i) * (P_pred(:, :, i) + dx * dx');
             end
+            P_pred_fused = imm_ekf.symmetrize(P_pred_fused);
+            P_pred_fused = imm_ekf.ensure_psd(P_pred_fused);
 
-            P_fused = zeros(6, 6);
-            for i = 1:n
-                dx = x_upd(:, i) - x_fused;
-                P_fused = P_fused + ...
-                    mu_new(i) * (P_upd(:, :, i) + dx * dx');
-            end
-            P_fused = imm_ekf.symmetrize(P_fused);
-            P_fused = imm_ekf.ensure_psd(P_fused);
-
-            obj.x = x_fused;
-            obj.P = P_fused;
-
-            est = struct();
-            est.x = x_fused;
-            est.P = P_fused;
-            est.mu = mu_new;
-            est.cbar = cbar;
-            est.mix = mix;
-            est.x_models = x_upd;
-            est.P_models = P_upd;
-            est.x_pred = x_pred;
-            est.P_pred = P_pred;
-            est.H = H_all;
-            est.S = S_all;
-            est.innov = innov_all;
-            est.loglik = loglik;
+            core = struct();
+            core.cbar = cbar;
+            core.mix = mix;
+            core.x0 = x0;
+            core.P0 = P0;
+            core.x_pred = x_pred;
+            core.P_pred = P_pred;
+            core.x_pred_fused = x_pred_fused;
+            core.P_pred_fused = P_pred_fused;
+            core.H = H_all;
+            core.J_pred = J_pred;
         end
     end
 
@@ -257,6 +385,13 @@ classdef imm_ekf < handle
             cfg.guidance = 'PEC';
             cfg.entropy = 'det';
             cfg.library = struct();
+
+            % Optional target-detection model from Zhu et al. (2023).
+            % PDA/clutter association is deliberately not implemented.
+            cfg.detection = struct( ...
+                'enable', false, ...
+                'Pfa', 1e-3, ...
+                'gate_factor', 3);
 
             cfg.rl = struct('alpha', 0.8, 'gamma', 0.5, ...
                             'zeta', 0.1, 'n_iter', 40);
@@ -324,6 +459,78 @@ classdef imm_ekf < handle
             end
         end
 
+        function det = detection_model(action, cfg, range, S)
+            %DETECTION_MODEL Waveform-dependent target detection model.
+            %
+            %   det = imm_ekf.detection_model(action, cfg, range)
+            %   det = imm_ekf.detection_model(action, cfg, range, S)
+            %
+            %   Implements the detection threshold, average false-alarm
+            %   probability and average detection probability of Eqs. (7)-(9)
+            %   of Zhu et al. (2023).  This is a detection model only; no PDA
+            %   association or clutter points are generated.
+            %
+            %   S is the innovation covariance used to size the rectangular
+            %   validation gate.  If omitted, the measurement covariance R is
+            %   used as a proxy.
+
+            if nargin < 2 || isempty(cfg)
+                cfg = imm_ekf.default_cfg();
+            else
+                cfg = imm_ekf.fill_cfg(cfg);
+            end
+            if nargin < 3 || isempty(range) || ~isfinite(range)
+                range = cfg.range;
+            end
+            range = max(abs(range), 1e-6);
+
+            R = waveform_library('covariance', action, cfg, range);
+            if nargin < 4 || isempty(S)
+                S = R;
+            end
+            S = imm_ekf.symmetrize(S);
+
+            nz = 3;
+            Pfa = max(cfg.detection.Pfa, realmin);
+            gate_factor = max(cfg.detection.gate_factor, realmin);
+
+            eta = max(cfg.R0^4 / range^4, cfg.eta_floor);
+            alpha = (1 + eta) / eta;
+
+            diagS = max(diag(S), realmin);
+            logV = nz * log(2 * gate_factor) + 0.5 * sum(log(diagS));
+            logB = -0.5 * (nz * log(2 * pi) + imm_ekf.logdet(R));
+
+            % Solve Eq. (8) for A = (1 + eta) * mu_bar_BD.
+            logA = ((alpha - 1) * logB - 0.5 * log(alpha) - ...
+                    log(Pfa) - logV) / alpha;
+
+            % Eq. (9).
+            logPD = -(1 / eta) * logA + (alpha - 1) * logB - ...
+                    0.5 * log(alpha);
+            PD = exp(logPD);
+            if ~isfinite(PD)
+                PD = 0;
+            end
+            PD = min(max(PD, 0), 1);
+
+            % Eq. (7) evaluated at the predicted measurement.
+            logNpred = -0.5 * (nz * log(2 * pi) + imm_ekf.logdet(S));
+            T_BD = ((1 + eta) / eta) * (logA + logNpred);
+
+            det = struct();
+            det.R = R;
+            det.S = S;
+            det.eta = eta;
+            det.alpha = alpha;
+            det.V = exp(logV);
+            det.mu_bar_BD = exp(logA) / (1 + eta);
+            det.P_D = PD;
+            det.P_FA = Pfa;
+            det.T_BD = T_BD;
+            det.range = range;
+        end
+
         function results = demo(cfg)
             %DEMO Closed-loop demo/self-test for the four-file project.
             if nargin < 1 || isempty(cfg)
@@ -371,9 +578,19 @@ classdef imm_ekf < handle
                     fprintf('  Fixed GPLFM : ARMSE pos = %.3f m, vel = %.3f m/s\n', ...
                         mean(fixed.pos_rmse(2:end)), ...
                         mean(fixed.vel_rmse(2:end)));
-                    fprintf('  PEC-ERQL    : ARMSE pos = %.3f m, vel = %.3f m/s\n', ...
+                    fprintf('  %s-ERQL    : ARMSE pos = %.3f m, vel = %.3f m/s\n', ...
+                        upper(char(cfg.guidance)), ...
                         mean(adaptive.pos_rmse(2:end)), ...
                         mean(adaptive.vel_rmse(2:end)));
+                    if cfg.detection.enable
+                        fprintf('  Mean P_D    : fixed %.3f, %s %.3f\n', ...
+                            mean(fixed.pd(2:end), 'omitnan'), ...
+                            upper(char(cfg.guidance)), ...
+                            mean(adaptive.pd(2:end), 'omitnan'));
+                        fprintf('  ALR         : fixed %.3f, %s %.3f\n', ...
+                            fixed.alr, upper(char(cfg.guidance)), ...
+                            adaptive.alr);
+                    end
                 end
             elseif cfg.demo.verbose
                 fprintf('\nIMM-EKF demo: %d trial(s), %d steps\n', ...
@@ -478,7 +695,7 @@ classdef imm_ekf < handle
             [Fca, Qca] = imm_ekf.ca_matrices(cfg);
             [Fct, Qct] = imm_ekf.ct_matrices(cfg);
 
-            models = struct('name', {}, 'F', {}, 'Q', {}, 'x', {}, 'P', {});
+            models = struct('name', {}, 'F', {}, 'Q', {}, 'x', {}, 'P', {}, 'J', {});
             models(1).name = 'CV';
             models(1).F = Fcv;
             models(1).Q = imm_ekf.ensure_psd(Qcv);
@@ -488,6 +705,12 @@ classdef imm_ekf < handle
             models(3).name = 'CT';
             models(3).F = Fct;
             models(3).Q = imm_ekf.ensure_psd(Qct);
+
+            P0 = imm_ekf.symmetrize(cfg.P0);
+            J0 = imm_ekf.inv_spd(P0);
+            for i = 1:numel(models)
+                models(i).J = J0;
+            end
         end
 
         function out = run_trial(cfg, actions, initial_idx, adaptive, seed)
@@ -511,7 +734,20 @@ classdef imm_ekf < handle
             x_est_hist(:, 1) = filter.x;
 
             es_hist = zeros(K + 1, 1);
-            es_hist(1) = control_decision.entropy(filter.P, cfg.entropy);
+            if strcmpi(cfg.guidance, 'PBCRLB')
+                es_hist(1) = control_decision.entropy(filter.bcrlb(), cfg.entropy);
+            else
+                es_hist(1) = control_decision.entropy(filter.P, cfg.entropy);
+            end
+
+            bcrlb_pos_hist = zeros(K + 1, 1);
+            bcrlb_vel_hist = zeros(K + 1, 1);
+            C0 = filter.bcrlb();
+            bcrlb_pos_hist(1) = C0(1, 1) + C0(4, 4);
+            bcrlb_vel_hist(1) = C0(2, 2) + C0(5, 5);
+
+            pd_hist = nan(K + 1, 1);
+            detected_hist = true(K + 1, 1);
 
             action_hist = zeros(K + 1, 1);
             lambda_hist = zeros(K + 1, 1);
@@ -535,11 +771,32 @@ classdef imm_ekf < handle
                 z = h + L * randn(3, 1);
                 z(3) = imm_ekf.wrap_angle(z(3));
 
-                est = filter.step(z, R);
+                detected = true;
+                if cfg.detection.enable
+                    [~, Hdet] = imm_ekf.measurement(filter.x, cfg.radar_pos);
+                    Sdet = Hdet * filter.P * Hdet' + R;
+                    det = imm_ekf.detection_model(actions(action_idx), ...
+                        cfg, r_true, Sdet);
+                    pd_hist(k + 1) = det.P_D;
+                    detected = rand() <= det.P_D;
+                end
+                detected_hist(k + 1) = detected;
+
+                if detected
+                    est = filter.step(z, R);
+                else
+                    est = filter.predict();
+                end
 
                 x_true_hist(:, k + 1) = x_true;
                 x_est_hist(:, k + 1) = est.x;
-                es_hist(k + 1) = control_decision.entropy(est.P, cfg.entropy);
+                if strcmpi(cfg.guidance, 'PBCRLB')
+                    es_hist(k + 1) = control_decision.entropy(est.C, cfg.entropy);
+                else
+                    es_hist(k + 1) = control_decision.entropy(est.P, cfg.entropy);
+                end
+                bcrlb_pos_hist(k + 1) = est.BCRLB_pos;
+                bcrlb_vel_hist(k + 1) = est.BCRLB_vel;
 
                 if adaptive && k < K
                     [action_idx, ~] = controller.select(filter);
@@ -561,6 +818,10 @@ classdef imm_ekf < handle
             out.pos_sq = sum(dpos.^2, 1).';
             out.vel_sq = sum(dvel.^2, 1).';
             out.es = es_hist;
+            out.bcrlb_pos = bcrlb_pos_hist;
+            out.bcrlb_vel = bcrlb_vel_hist;
+            out.pd = pd_hist;
+            out.detected = detected_hist;
             out.action_idx = action_hist;
             out.lambda = lambda_hist;
             out.b = b_hist;
@@ -607,10 +868,15 @@ classdef imm_ekf < handle
             pos_sq = zeros(Kp1, 1);
             vel_sq = zeros(Kp1, 1);
             es = zeros(Kp1, 1);
+            bcrlb_pos = zeros(Kp1, 1);
+            bcrlb_vel = zeros(Kp1, 1);
             lambda = zeros(Kp1, 1);
             b = zeros(Kp1, 1);
             type_index = zeros(Kp1, 1);
             action_idx = zeros(Kp1, 1);
+            pd_sum = zeros(Kp1, 1);
+            pd_count = zeros(Kp1, 1);
+            detected = zeros(Kp1, 1);
 
             x_true = zeros(6, Kp1);
             x_est = zeros(6, Kp1);
@@ -620,23 +886,38 @@ classdef imm_ekf < handle
                 pos_sq = pos_sq + tr.pos_sq;
                 vel_sq = vel_sq + tr.vel_sq;
                 es = es + tr.es;
+                bcrlb_pos = bcrlb_pos + tr.bcrlb_pos;
+                bcrlb_vel = bcrlb_vel + tr.bcrlb_vel;
                 lambda = lambda + tr.lambda;
                 b = b + tr.b;
                 type_index = type_index + tr.type_index;
                 action_idx = action_idx + tr.action_idx;
+                pd_valid = isfinite(tr.pd);
+                pd_sum(pd_valid) = pd_sum(pd_valid) + tr.pd(pd_valid);
+                pd_count(pd_valid) = pd_count(pd_valid) + 1;
+                detected = detected + double(tr.detected);
                 x_true = x_true + tr.x_true;
                 x_est = x_est + tr.x_est;
             end
+
+            pd_mean = nan(Kp1, 1);
+            has_pd = pd_count > 0;
+            pd_mean(has_pd) = pd_sum(has_pd) ./ pd_count(has_pd);
 
             agg = struct();
             agg.time = time;
             agg.pos_rmse = sqrt(pos_sq / n);
             agg.vel_rmse = sqrt(vel_sq / n);
             agg.es = es / n;
+            agg.bcrlb_pos = bcrlb_pos / n;
+            agg.bcrlb_vel = bcrlb_vel / n;
             agg.lambda = lambda / n;
             agg.b = b / n;
             agg.type_index = type_index / n;
             agg.action_idx = action_idx / n;
+            agg.pd = pd_mean;
+            agg.detected = detected / n;
+            agg.alr = 1 - mean(detected(has_pd) / n);
             agg.x_true = x_true / n;
             agg.x_est = x_est / n;
         end
@@ -666,6 +947,7 @@ classdef imm_ekf < handle
         function plot_results(results)
             fixed = results.fixed;
             t = fixed.time;
+            guidance_label = upper(char(results.cfg.guidance));
 
             figure('Name', 'IMM-EKF trajectory');
             plot(fixed.x_true(1, :), fixed.x_true(4, :), 'k-', 'LineWidth', 1.5);
@@ -683,7 +965,7 @@ classdef imm_ekf < handle
             if isfield(results, 'adaptive')
                 hold on;
                 plot(t, results.adaptive.pos_rmse, 'r-', 'LineWidth', 1.2);
-                legend('Fixed GPLFM', 'PEC-ERQL', 'Location', 'best');
+                legend('Fixed GPLFM', [guidance_label '-ERQL'], 'Location', 'best');
             end
             grid on;
             ylabel('Position RMSE (m)');
@@ -694,19 +976,45 @@ classdef imm_ekf < handle
             if isfield(results, 'adaptive')
                 hold on;
                 plot(t, results.adaptive.vel_rmse, 'r-', 'LineWidth', 1.2);
-                legend('Fixed GPLFM', 'PEC-ERQL', 'Location', 'best');
+                legend('Fixed GPLFM', [guidance_label '-ERQL'], 'Location', 'best');
             end
             grid on;
             xlabel('Time (s)');
             ylabel('Velocity RMSE (m/s)');
             title('Velocity tracking error');
 
+            figure('Name', 'IMM-EKF BCRLB');
+            subplot(2, 1, 1);
+            plot(t, sqrt(max(fixed.bcrlb_pos, 0)), 'k-', 'LineWidth', 1.2);
+            if isfield(results, 'adaptive')
+                hold on;
+                plot(t, sqrt(max(results.adaptive.bcrlb_pos, 0)), ...
+                    'r-', 'LineWidth', 1.2);
+                legend('Fixed GPLFM', [guidance_label '-ERQL'], 'Location', 'best');
+            end
+            grid on;
+            ylabel('BCRLB position (m)');
+            title('Position BCRLB');
+
+            subplot(2, 1, 2);
+            plot(t, sqrt(max(fixed.bcrlb_vel, 0)), 'k-', 'LineWidth', 1.2);
+            if isfield(results, 'adaptive')
+                hold on;
+                plot(t, sqrt(max(results.adaptive.bcrlb_vel, 0)), ...
+                    'r-', 'LineWidth', 1.2);
+                legend('Fixed GPLFM', [guidance_label '-ERQL'], 'Location', 'best');
+            end
+            grid on;
+            xlabel('Time (s)');
+            ylabel('BCRLB velocity (m/s)');
+            title('Velocity BCRLB');
+
             figure('Name', 'IMM-EKF entropy');
             plot(t, fixed.es, 'k-', 'LineWidth', 1.2);
             if isfield(results, 'adaptive')
                 hold on;
                 plot(t, results.adaptive.es, 'r-', 'LineWidth', 1.2);
-                legend('Fixed GPLFM', 'PEC-ERQL', 'Location', 'best');
+                legend('Fixed GPLFM', [guidance_label '-ERQL'], 'Location', 'best');
             end
             grid on;
             xlabel('Time (s)');
@@ -715,11 +1023,14 @@ classdef imm_ekf < handle
 
             if isfield(results, 'adaptive')
                 figure('Name', 'IMM-EKF waveform selection');
+                types = unique({results.library.type}, 'stable');
+                type_label = strjoin(arrayfun(@(k) sprintf('%d=%s', ...
+                    k, types{k}), 1:numel(types), 'UniformOutput', false), ', ');
                 subplot(3, 1, 1);
                 stairs(t, results.adaptive.type_index, 'LineWidth', 1.2);
                 grid on;
                 ylabel('Waveform type');
-                title('Selected waveform type (1=GPLFM, 2=GPCW, 3=TPCW)');
+                title(['Selected waveform type (' type_label ')']);
 
                 subplot(3, 1, 2);
                 stairs(t, results.adaptive.lambda, 'LineWidth', 1.2);
@@ -734,10 +1045,58 @@ classdef imm_ekf < handle
                 ylabel('b (Hz/s)');
                 title('Selected FM slope');
             end
+
+            has_detection = any(isfinite(results.fixed.pd));
+            if has_detection
+                figure('Name', 'IMM-EKF detection');
+                subplot(2, 1, 1);
+                plot(t, results.fixed.pd, 'k-', 'LineWidth', 1.2);
+                if isfield(results, 'adaptive')
+                    hold on;
+                    plot(t, results.adaptive.pd, 'r-', 'LineWidth', 1.2);
+                    legend('Fixed GPLFM', [guidance_label '-ERQL'], ...
+                        'Location', 'best');
+                end
+                grid on;
+                ylabel('P_D');
+                title('Detection probability');
+
+                subplot(2, 1, 2);
+                plot(t, results.fixed.detected, 'k-', 'LineWidth', 1.2);
+                if isfield(results, 'adaptive')
+                    hold on;
+                    plot(t, results.adaptive.detected, 'r-', ...
+                        'LineWidth', 1.2);
+                    legend('Fixed GPLFM', [guidance_label '-ERQL'], ...
+                        'Location', 'best');
+                end
+                grid on;
+                xlabel('Time (s)');
+                ylabel('Detection rate');
+                title('Target detection rate');
+            end
         end
 
         function S = symmetrize(S)
             S = (S + S') / 2;
+        end
+
+        function X = inv_spd(A)
+            %INV_SPD Symmetric positive-definite inverse with jitter fallback.
+            A = imm_ekf.symmetrize(A);
+            n = size(A, 1);
+            [~, p] = chol(A);
+            if p ~= 0
+                scale = max(trace(A) / n, realmin);
+                A = A + 1e-12 * scale * eye(n);
+                [~, p] = chol(A);
+                if p ~= 0
+                    A = A + 1e-10 * scale * eye(n);
+                end
+            end
+            X = A \ eye(n);
+            X = imm_ekf.symmetrize(X);
+            X = imm_ekf.ensure_psd(X);
         end
 
         function S = ensure_psd(S)

@@ -3,9 +3,9 @@ classdef control_decision < handle
 %
 %   This controller implements the ERQL action-selection block of Zhu et al.
 %   (2025).  It scores every waveform action using the model-weighted
-%   predicted covariance from predictive_guidance, updates a Q-table with the
-%   entropy-change reward, and selects the next action with zeta-greedy
-%   exploration.
+%   predicted covariance (PEC) or the predicted Bayesian CRLB (PBCRLB) from
+%   predictive_guidance, updates a Q-table with the entropy-change reward,
+%   and selects the next action with zeta-greedy exploration.
 %
 %   Usage:
 %       ctrl = control_decision(cfg, actions);
@@ -51,7 +51,16 @@ classdef control_decision < handle
             %   on predictive_guidance, and the Q-table is updated repeatedly
             %   for cfg.rl.n_iter iterations.
 
-            ES_now = control_decision.entropy(filter.P, obj.cfg.entropy);
+            % Use the same covariance criterion as the predictive guidance.
+            % Mixing det(P) here with a predicted det(C) would make the
+            % entropy-change reward inconsistent for PBCRLB.
+            if strcmpi(obj.cfg.guidance, 'PBCRLB')
+                ES_now = control_decision.entropy( ...
+                    filter.bcrlb(), obj.cfg.entropy);
+            else
+                ES_now = control_decision.entropy( ...
+                    filter.P, obj.cfg.entropy);
+            end
 
             alpha = obj.cfg.rl.alpha;
             gamma = obj.cfg.rl.gamma;
